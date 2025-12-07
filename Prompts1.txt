@@ -1,0 +1,58 @@
+Context Engineering Assembler (Java SpringBoot)
+OVERALL GOAL: Create a modular, deterministic Java SpringBoot application implementing the core Context Engineering function: the ContextAssemblerService. This service must execute the "Fetch Context" and "Prepare Context" stages to construct a canonical ContextPayload dictionary for a single LLM invocation.
+FRAMEWORK: Java 17+, Spring Boot 3.x.
+1. Context Data Structures (Core Models)
+Define the required data models that serve as input and output for the service.
+A. ContextKey Enum: Define an enumeration to strictly type the keys used in the final payload map.
+• SYSTEM_INSTRUCTIONS
+• TOOL_DEFINITIONS
+• FEW_SHOT_EXAMPLES
+• LONG_TERM_MEMORY
+• EXTERNAL_RAG_KNOWLEDGE
+• CONVERSATION_HISTORY
+• SCRATCHPAD_STATE
+• USER_PROMPT
+B. ContextPayload Interface/Type: Define the output structure as a generic map.
+• Map<ContextKey, Object>
+C. SessionEvent Record/Class: Define a simple model for conversation history events, including simulated token count.
+• role (String, e.g., "user", "model")
+• content (String)
+• tokenCount (Integer)
+• timestamp (Instant)
+2. External Service Clients (Abstraction)
+Define mock Java interfaces for the necessary external systems, ensuring the ContextAssemblerService is decoupled (a core principle for production readiness).
+A. SessionStoreClient Interface:
+• Method: getSessionHistory(String sessionId) -> List<SessionEvent>
+• Method: getScratchpadState(String sessionId) -> Map<String, Object>
+B. MemoryManagerClient Interface:
+• Method: retrieveLongTermMemory(String userId, String userQuery) -> List<String> (Retrieves personalized facts, scoped per-user, based on relevance, recency, and importance).
+C. RAGClient Interface:
+• Method: retrieveExternalKnowledge(String userQuery) -> List<String> (Retrieves static, factual, authoritative business data chunks).
+3. Context Assembler Service Implementation
+Implement the core logic in a Spring service class. Assume dependencies are injected (@Autowired).
+Class: ContextAssemblerService (@Service)
+Public Method: assembleContext(String sessionId, String userQuery) -> ContextPayload
+Implementation Steps (Deterministic Pipeline):
+Step 3.1: Fetch Context (Retrieval Phase)
+This phase collects all raw information synchronously.
+1. Static Retrieval:
+    ◦ Load high-level, static directives: SYSTEM_INSTRUCTIONS, TOOL_DEFINITIONS, and relevant FEW_SHOT_EXAMPLES. (These can be hardcoded strings or loaded from a configuration).
+2. Dynamic Retrieval (Session):
+    ◦ Call SessionStoreClient.getSessionHistory(sessionId) to get raw CONVERSATION_HISTORY (events).
+    ◦ Call SessionStoreClient.getScratchpadState(sessionId) to get SCRATCHPAD_STATE.
+3. Dynamic Retrieval (Knowledge):
+    ◦ Call MemoryManagerClient.retrieveLongTermMemory(...) using the userQuery to fetch personalized facts (LONG_TERM_MEMORY).
+    ◦ Call RAGClient.retrieveExternalKnowledge(userQuery) to fetch factual business data (EXTERNAL_RAG_KNOWLEDGE).
+Step 3.2: Prepare Context (Assembly and Compaction Phase)
+This phase transforms the raw data, ensuring token limits are respected.
+1. History Compaction: Implement the Token-Based Truncation strategy for the raw conversation history.
+    ◦ Set a maximum limit (e.g., MAX_HISTORY_TOKENS = 4000).
+    ◦ Iterate through the raw history events backward (from most recent).
+    ◦ Include events in the compacted list as long as the total tokenCount does not exceed the limit.
+    ◦ The resulting compacted list is the final value for the CONVERSATION_HISTORY key.
+2. Format Components: Ensure all retrieved lists (Memory, RAG data) are formatted into clean, single strings or structured JSON/Map objects suitable for prompt injection. Long-Term Memory (LTM) should be clearly formatted (e.g., as a bulleted list of facts).
+3. Final Payload Construction: Construct the final ContextPayload map using the defined ContextKey enumeration and the processed data from Steps 3.1 and 3.2.
+    ◦ Include the original userQuery under the USER_PROMPT key.
+    ◦ Return the assembled ContextPayload.
+--------------------------------------------------------------------------------
+INSTRUCTIONS TO COPILOT: Generate the complete Java SpringBoot code structure (including main application class, data models, client interfaces, and the fully implemented ContextAssemblerService) based on the steps defined above. Use reasonable mock logic for the client methods.

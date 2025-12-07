@@ -1,0 +1,480 @@
+Context Engineering Assembler (Java SpringBoot) - Enhanced Production Version
+================================================================================
+
+OVERALL GOAL: Create a production-ready, modular, deterministic Java SpringBoot 
+application implementing the core Context Engineering function: the 
+ContextAssemblerService. This service must execute the "Fetch Context" and 
+"Prepare Context" stages to construct a canonical ContextPayload dictionary for 
+a single LLM invocation, with enterprise-grade features including error handling, 
+observability, security, and performance optimization.
+
+FRAMEWORK: Java 17+, Spring Boot 3.x, Spring AOP, Micrometer, OpenTelemetry, 
+Resilience4j
+
+================================================================================
+1. CONTEXT DATA STRUCTURES (Core Models)
+================================================================================
+
+Define the required data models that serve as input and output for the service.
+
+A. ContextKey Enum: Define an enumeration to strictly type the keys used in 
+   the final payload map.
+   • SYSTEM_INSTRUCTIONS
+   • TOOL_DEFINITIONS
+   • FEW_SHOT_EXAMPLES
+   • LONG_TERM_MEMORY
+   • EXTERNAL_RAG_KNOWLEDGE
+   • CONVERSATION_HISTORY
+   • SCRATCHPAD_STATE
+   • USER_PROMPT
+
+B. ContextPayload Class: Define the output structure with metadata.
+   • Map<ContextKey, Object> payload
+   • ContextMetadata metadata (see below)
+
+C. ContextMetadata Record: Track assembly metadata.
+   • sessionId (String)
+   • userId (String)
+   • assembledAt (Instant)
+   • totalTokens (Integer)
+   • tokenBreakdown (Map<String, Integer>) - tokens per context key
+   • assemblyDuration (Duration)
+   • sources (List<String>) - which clients were called
+   • warnings (List<String>) - any partial failures or issues
+
+D. SessionEvent Record: Define a model for conversation history events.
+   • role (String, e.g., "user", "model", "system")
+   • content (String)
+   • tokenCount (Integer) - must be non-negative
+   • timestamp (Instant)
+   • Validation: role must be one of valid values, tokenCount >= 0
+
+E. ContextAssemblyResult Class: Wrapper for result with warnings.
+   • payload (ContextPayload)
+   • warnings (List<String>)
+   • partial (boolean) - true if some context components failed
+   • Static factory methods: success(), partial()
+
+F. Exception Hierarchy:
+   • ContextRetrievalException (base, extends RuntimeException)
+   • SessionNotFoundException (extends ContextRetrievalException)
+   • TokenLimitExceededException (extends ContextRetrievalException)
+   • ContextAssemblyException (extends RuntimeException)
+
+================================================================================
+2. EXTERNAL SERVICE CLIENTS (Abstraction with Resilience)
+================================================================================
+
+Define Java interfaces for external systems with async support and exception 
+handling. All methods should be annotated with @Retryable and @Timed for 
+resilience and observability.
+
+A. SessionStoreClient Interface:
+   Synchronous Methods:
+   • getSessionHistory(String sessionId) -> List<SessionEvent>
+     - Throws: SessionNotFoundException, ContextRetrievalException
+     - Annotated: @Retryable(maxAttempts=3, backoff=@Backoff(delay=100))
+     - Annotated: @Timed(name="session.history.retrieval")
+   
+   • getScratchpadState(String sessionId) -> Map<String, Object>
+     - Throws: SessionNotFoundException, ContextRetrievalException
+     - Annotated: @Retryable, @Timed
+
+   Asynchronous Methods (for parallel processing):
+   • getSessionHistoryAsync(String sessionId) -> CompletableFuture<List<SessionEvent>>
+   • getScratchpadStateAsync(String sessionId) -> CompletableFuture<Map<String, Object>>
+
+B. MemoryManagerClient Interface:
+   Synchronous Methods:
+   • retrieveLongTermMemory(String userId, String userQuery, int maxItems) 
+     -> List<String>
+     - Retrieves personalized facts, scoped per-user, based on relevance, 
+       recency, and importance
+     - Throws: ContextRetrievalException
+     - Annotated: @Retryable, @Timed
+
+   Asynchronous Methods:
+   • retrieveLongTermMemoryAsync(String userId, String userQuery, int maxItems) 
+     -> CompletableFuture<List<String>>
+
+C. RAGClient Interface:
+   Synchronous Methods:
+   • retrieveExternalKnowledge(String userQuery, int maxItems) -> List<String>
+     - Retrieves static, factual, authoritative business data chunks
+     - Throws: ContextRetrievalException
+     - Annotated: @Retryable, @Timed
+
+   Asynchronous Methods:
+   • retrieveExternalKnowledgeAsync(String userQuery, int maxItems) 
+     -> CompletableFuture<List<String>>
+
+D. ContextConfigurationService Interface (NEW):
+   • getSystemInstructions() -> String
+   • getToolDefinitions() -> String
+   • getFewShotExamples(String context) -> List<String>
+   • getStaticContext() -> Map<ContextKey, Object>
+   - Can load from application.yml, database, or files
+   - Should be cached to avoid repeated loading
+
+================================================================================
+3. CONFIGURATION MANAGEMENT
+================================================================================
+
+A. ContextAssemblerProperties Class (@ConfigurationProperties):
+   • maxHistoryTokens (Integer, default: 4000)
+   • maxLongTermMemoryItems (Integer, default: 10)
+   • maxRagKnowledgeItems (Integer, default: 5)
+   • clientTimeoutSeconds (Integer, default: 5)
+   • enableParallelRetrieval (Boolean, default: true)
+   • threadPoolSize (Integer, default: 10)
+   • enableCaching (Boolean, default: true)
+   • cacheTtlSeconds (Integer, default: 300)
+
+B. application.yml structure:
+   context:
+     assembler:
+       max-history-tokens: 4000
+       max-long-term-memory-items: 10
+       max-rag-knowledge-items: 5
+       client-timeout-seconds: 5
+       enable-parallel-retrieval: true
+       thread-pool-size: 10
+       enable-caching: true
+       cache-ttl-seconds: 300
+
+================================================================================
+4. ERROR HANDLING & RESILIENCE
+================================================================================
+
+A. Retry Strategy:
+   • Use Spring Retry (@Retryable) on all client methods
+   • Exponential backoff: 100ms, 200ms, 400ms
+   • Max 3 retry attempts
+   • Retry on ContextRetrievalException, not on SessionNotFoundException
+
+B. Timeout Handling:
+   • Use CompletableFuture.supplyAsync() with timeout
+   • Default timeout: 5 seconds per client call
+   • Fail fast if critical components (session history) timeout
+   • Continue with partial context if non-critical components timeout
+
+C. Partial Failure Handling:
+   • If one client fails after retries, log warning and continue
+   • Add warning to ContextMetadata.warnings list
+   • Mark result as partial if any component failed
+   • Critical components (session history): fail fast
+   • Non-critical components (memory, RAG): continue with empty list
+
+D. Circuit Breaker (Optional, using Resilience4j):
+   • Implement circuit breaker for external client calls
+   • Open circuit after 5 consecutive failures
+   • Half-open after 60 seconds
+   • Fallback to cached or empty results when circuit is open
+
+================================================================================
+5. CONTEXT ASSEMBLER SERVICE IMPLEMENTATION
+================================================================================
+
+Class: ContextAssemblerService (@Service, @Slf4j)
+
+Dependencies (injected via constructor):
+• SessionStoreClient
+• MemoryManagerClient
+• RAGClient
+• ContextConfigurationService
+• ContextAssemblerProperties
+• TokenEstimator (see section 6)
+• MeterRegistry (Micrometer)
+• Tracer (OpenTelemetry)
+• ExecutorService (for async operations)
+
+Public Methods:
+
+A. assembleContext(String sessionId, String userQuery) -> ContextAssemblyResult
+   Main synchronous method with full error handling and observability.
+
+B. assembleContextAsync(String sessionId, String userQuery) 
+   -> CompletableFuture<ContextAssemblyResult>
+   Asynchronous version using parallel retrieval for better performance.
+
+Implementation Steps (Deterministic Pipeline):
+
+Step 5.1: Input Validation
+1. Validate sessionId: not null, not blank, valid format
+2. Validate userQuery: not null, not blank, max length 10000
+3. Extract userId from sessionId (validation)
+4. Sanitize userQuery (prevent injection attacks)
+5. Create OpenTelemetry span for tracing
+6. Start Micrometer timer for metrics
+
+Step 5.2: Fetch Context (Retrieval Phase)
+This phase collects all raw information, with parallel execution if enabled.
+
+1. Static Retrieval (synchronous, cached):
+   • Load SYSTEM_INSTRUCTIONS from ContextConfigurationService
+   • Load TOOL_DEFINITIONS from ContextConfigurationService
+   • Load FEW_SHOT_EXAMPLES from ContextConfigurationService
+   • These should be cached to avoid repeated loading
+
+2. Dynamic Retrieval - Session (parallel if enabled):
+   • Call SessionStoreClient.getSessionHistory(sessionId) 
+     → CONVERSATION_HISTORY (raw events)
+   • Call SessionStoreClient.getScratchpadState(sessionId) 
+     → SCRATCHPAD_STATE
+   • Handle SessionNotFoundException: fail fast
+   • Handle ContextRetrievalException: retry, then fail if critical
+
+3. Dynamic Retrieval - Knowledge (parallel if enabled):
+   • Call MemoryManagerClient.retrieveLongTermMemory(userId, userQuery, maxItems)
+     → LONG_TERM_MEMORY
+   • Call RAGClient.retrieveExternalKnowledge(userQuery, maxItems)
+     → EXTERNAL_RAG_KNOWLEDGE
+   • Handle ContextRetrievalException: retry, then continue with empty list
+   • Log warnings for failures
+
+Step 5.3: Prepare Context (Assembly and Compaction Phase)
+This phase transforms raw data, ensuring token limits are respected.
+
+1. History Compaction: Token-Based Truncation
+   • Use MAX_HISTORY_TOKENS from configuration
+   • Iterate through raw history events backward (most recent first)
+   • Include events as long as total tokenCount <= limit
+   • Use TokenEstimator to validate/refine token counts
+   • Result: compacted List<SessionEvent> for CONVERSATION_HISTORY
+
+2. Format Components:
+   • Format LONG_TERM_MEMORY: Convert List<String> to formatted string
+     (e.g., bulleted list: "• Fact 1\n• Fact 2\n...")
+   • Format EXTERNAL_RAG_KNOWLEDGE: Convert List<String> to formatted string
+     (e.g., numbered list or JSON structure)
+   • Format SCRATCHPAD_STATE: Convert Map<String, Object> to JSON string
+   • All formatting should be consistent and LLM-friendly
+
+3. Token Estimation and Validation:
+   • Use TokenEstimator to estimate tokens for each component
+   • Store token breakdown in ContextMetadata
+   • Log token counts for observability
+   • Warn if total tokens exceed expected limits
+
+4. Final Payload Construction:
+   • Construct Map<ContextKey, Object> with all components
+   • Include original (sanitized) userQuery under USER_PROMPT
+   • Create ContextMetadata with:
+     - sessionId, userId, assembledAt, totalTokens
+     - tokenBreakdown per context key
+     - assemblyDuration
+     - sources (list of clients called)
+     - warnings (any failures or issues)
+   • Wrap in ContextPayload with metadata
+   • Return ContextAssemblyResult.success() or .partial() based on warnings
+
+Step 5.4: Observability
+1. Logging (structured with SLF4J):
+   • INFO: Context assembly started (sessionId, userQuery length)
+   • INFO: Context assembly completed (duration, totalTokens, status)
+   • WARN: Partial failures (which components failed)
+   • ERROR: Complete failures (with exception details)
+   • DEBUG: Token breakdown, component retrieval times
+
+2. Metrics (Micrometer):
+   • Timer: context.assemble.duration (tagged with status: success/failure)
+   • Counter: context.assemble.count (tagged with status)
+   • Gauge: context.assemble.tokens.total
+   • Histogram: context.assemble.tokens.breakdown (per context key)
+   • Counter: context.client.call.count (tagged with client, status)
+
+3. Tracing (OpenTelemetry):
+   • Create span: "context.assemble"
+   • Child spans for each client call
+   • Tags: sessionId, userId, totalTokens, status
+   • Events: "context.retrieved", "context.compacted", "context.assembled"
+
+================================================================================
+6. SUPPORTING SERVICES
+================================================================================
+
+A. TokenEstimator Interface/Implementation:
+   • estimateTokens(String text) -> int
+   • estimateTokens(Map<ContextKey, Object> payload) -> int
+   • recordActualTokens(String text, int estimated, int actual) -> void
+   • Implementation: Use tiktoken library or approximation algorithm
+   • Cache token estimates for identical text
+
+B. ContextValidator Component:
+   • validateSessionId(String sessionId) -> void
+   • validateUserQuery(String userQuery) -> void
+   • validateContextPayload(ContextPayload payload) -> void
+   • sanitizeUserQuery(String userQuery) -> String
+   • extractUserId(String sessionId) -> String
+
+C. ContextFormatter Component:
+   • formatLongTermMemory(List<String> items) -> String
+   • formatRagKnowledge(List<String> items) -> String
+   • formatScratchpadState(Map<String, Object> state) -> String
+   • formatConversationHistory(List<SessionEvent> events) -> String
+
+================================================================================
+7. SECURITY
+================================================================================
+
+A. Input Validation:
+   • Validate all inputs (sessionId, userQuery) for null, blank, format
+   • Enforce length limits (userQuery max 10000 chars)
+   • Validate sessionId format (prevent injection)
+
+B. User Context:
+   • Extract userId from sessionId securely
+   • Validate user has access to session
+   • Scope memory retrieval to userId (prevent data leakage)
+
+C. PII Handling:
+   • Mask PII in logs (don't log full conversation history)
+   • Sanitize user query before logging
+   • Audit log context assembly events (who, when, what)
+
+D. Injection Prevention:
+   • Sanitize userQuery to prevent prompt injection
+   • Validate all context components before assembly
+   • Escape special characters in user input
+
+================================================================================
+8. PERFORMANCE OPTIMIZATION
+================================================================================
+
+A. Parallel Retrieval:
+   • Use CompletableFuture.allOf() for parallel client calls
+   • Configure ExecutorService with thread pool (size from config)
+   • Implement async versions of all client methods
+   • Use CompletableFuture.supplyAsync() with timeout
+
+B. Caching:
+   • Cache static context (system instructions, tool definitions) using Spring Cache
+   • Cache formatted memory/RAG results with TTL (from config)
+   • Use @Cacheable on ContextConfigurationService methods
+   • Cache key: content hash or identifier
+
+C. Token Estimation Optimization:
+   • Cache token estimates for identical text
+   • Use approximation for large texts (sample-based)
+   • Batch token estimation when possible
+
+================================================================================
+9. TESTING REQUIREMENTS
+================================================================================
+
+A. Unit Tests (ContextAssemblerServiceTest):
+   • Test successful context assembly
+   • Test partial failure handling (one client fails)
+   • Test complete failure handling (critical client fails)
+   • Test history compaction within token limits
+   • Test history compaction exceeding token limits
+   • Test empty context handling
+   • Test null/empty input validation
+   • Test token estimation accuracy
+   • Test formatting of all components
+   • Use @Mock for all client dependencies
+
+B. Integration Tests:
+   • Test with real Spring context
+   • Test with real client implementations (mocked)
+   • Test configuration loading
+   • Test caching behavior
+   • Test async execution
+
+C. Performance Tests:
+   • Test assembly time < 1 second for typical case
+   • Test parallel retrieval improves performance
+   • Test token estimation performance
+   • Load test with concurrent requests
+
+================================================================================
+10. IMPLEMENTATION CHECKLIST
+================================================================================
+
+When generating code, ensure:
+
+[ ] All data models have validation
+[ ] All client interfaces have exception declarations
+[ ] All client interfaces have async versions
+[ ] All client methods have @Retryable and @Timed annotations
+[ ] Service has structured logging (SLF4J @Slf4j)
+[ ] Service has metrics (Micrometer MeterRegistry)
+[ ] Service has distributed tracing (OpenTelemetry Tracer)
+[ ] All configuration is externalized (@ConfigurationProperties)
+[ ] Input validation is implemented (ContextValidator)
+[ ] Error handling with retry is implemented
+[ ] Partial failure handling is implemented
+[ ] Parallel retrieval is implemented (if enabled)
+[ ] Token estimation is accurate (TokenEstimator)
+[ ] Caching is implemented for static context
+[ ] Security: input validation, PII masking, injection prevention
+[ ] Unit tests cover all scenarios
+[ ] Integration tests validate end-to-end flow
+[ ] Performance tests validate time limits
+[ ] JavaDoc documentation is comprehensive
+[ ] All exceptions are properly documented
+[ ] Configuration properties are documented
+
+================================================================================
+11. MOCK IMPLEMENTATIONS
+================================================================================
+
+For development/testing, provide mock implementations:
+
+A. MockSessionStoreClient:
+   • Return sample session history (10-20 events)
+   • Return sample scratchpad state (key-value map)
+   • Simulate delays (50-200ms)
+   • Option to simulate failures for testing
+
+B. MockMemoryManagerClient:
+   • Return 5-10 sample memory items
+   • Simulate delays (100-300ms)
+   • Option to simulate failures
+
+C. MockRAGClient:
+   • Return 3-5 sample knowledge chunks
+   • Simulate delays (150-400ms)
+   • Option to simulate failures
+
+D. MockTokenEstimator:
+   • Simple approximation: tokens ≈ characters / 4
+   • Or use actual tiktoken library if available
+
+================================================================================
+INSTRUCTIONS TO COPILOT
+================================================================================
+
+Generate the complete Java SpringBoot code structure including:
+
+1. Main application class with @SpringBootApplication
+2. All data models (records, classes, enums) with validation
+3. All client interfaces with sync/async methods and annotations
+4. Configuration properties class
+5. Supporting services (TokenEstimator, ContextValidator, ContextFormatter)
+6. Fully implemented ContextAssemblerService with:
+   - Error handling and resilience
+   - Observability (logging, metrics, tracing)
+   - Security (validation, sanitization)
+   - Performance optimization (parallel retrieval, caching)
+7. Mock implementations for all clients
+8. Comprehensive unit tests
+9. Integration test example
+10. application.yml with configuration
+11. pom.xml or build.gradle with all dependencies
+
+Use Spring Boot 3.x best practices:
+- Constructor injection (not @Autowired on fields)
+- @RequiredArgsConstructor from Lombok
+- @Slf4j for logging
+- @ConfigurationProperties for configuration
+- Spring Retry for retry logic
+- Micrometer for metrics
+- OpenTelemetry for tracing
+- Spring Cache for caching
+
+Ensure code is production-ready with proper error handling, logging, and 
+observability.
+
+================================================================================
+
